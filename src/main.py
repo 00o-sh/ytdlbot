@@ -1,12 +1,7 @@
-#!/usr/local/bin/python3
-# coding: utf-8
+"""Single application entry point for Bot and Worker modes."""
 
-# ytdlbot - new.py
-# 8/14/21 14:37
-#
-
-__author__ = "Benny <benny.think@gmail.com>"
-
+import argparse
+import functools
 import logging
 import os
 import re
@@ -18,42 +13,46 @@ from typing import Any
 
 import psutil
 import pyrogram.errors
-import yt_dlp
-from apscheduler.schedulers.background import BackgroundScheduler
-from pyrogram import Client, enums, filters, types
+from pyrogram import Client, enums, filters, idle, types
 
 from config import (
     APP_HASH,
     APP_ID,
     AUTHORIZED_USER,
     BOT_TOKEN,
-    ENABLE_ARIA2,
     ENABLE_FFMPEG,
-    M3U8_SUPPORT,
-    ENABLE_VIP,
     OWNER,
-    PROVIDER_TOKEN,
-    TOKEN_PRICE,
     BotText,
+    validate_config,
 )
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Run the Telegram Bot or a Celery Worker.")
+    parser.add_argument("--mode", choices=("bot", "worker"), help="Run mode (overrides MODE; default: bot)")
+    args = parser.parse_args(argv)
+    args.mode = args.mode if args.mode is not None else os.environ.get("MODE", os.environ.get("ROLE", "bot"))
+    if args.mode not in {"bot", "worker"}:
+        parser.error("MODE must be bot or worker")
+    return args
+
+
+startup_args = parse_args() if __name__ == "__main__" else None
+
 from database.model import (
-    credit_account,
     get_format_settings,
-    get_free_quota,
-    get_paid_quota,
     get_quality_settings,
-    init_user,
-    reset_free,
+    migrate,
     set_user_settings,
 )
 from engine import direct_entrance, youtube_entrance, special_download_entrance
+from engine.security import validate_url
 from utils import extract_url_and_name, sizeof_fmt, timeof_fmt
 
-logging.info("Authorized users are %s", AUTHORIZED_USER)
 logging.getLogger("apscheduler.executors.default").propagate = False
 
 
-def create_app(name: str, workers: int = 64) -> Client:
+def create_app(name: str, workers: int = min(32, (os.cpu_count() or 0) + 4)) -> Client:
     return Client(
         name,
         APP_ID,
@@ -65,16 +64,19 @@ def create_app(name: str, workers: int = 64) -> Client:
     )
 
 
-app = create_app("main")
+app = None
 
 
 def private_use(func):
+    @functools.wraps(func)
     def wrapper(client: Client, message: types.Message):
         chat_id = getattr(message.from_user, "id", None)
 
         # message type check
-        if message.chat.type != enums.ChatType.PRIVATE and not getattr(message, "text", "").lower().startswith("/ytdl"):
-            logging.debug("%s, it's annoying me...🙄️ ", message.text)
+        if message.chat.type != enums.ChatType.PRIVATE and not getattr(message, "text", "").lower().startswith(
+            ("/ytdl", "/direct", "/spdl")
+        ):
+            logging.debug("Ignoring group message")
             return
 
         # authorized users check
@@ -83,8 +85,8 @@ def private_use(func):
         else:
             users = []
 
-        if users and chat_id and chat_id not in users:
-            message.reply_text("BotText.private", quote=True)
+        if users and chat_id not in users:
+            message.reply_text("You are not authorized to use this bot.")
             return
 
         return func(client, message)
@@ -92,121 +94,41 @@ def private_use(func):
     return wrapper
 
 
-@app.on_message(filters.command(["start"]))
 def start_handler(client: Client, message: types.Message):
     from_id = message.chat.id
-    init_user(from_id)
     logging.info("%s welcome to youtube-dl bot!", message.from_user.id)
     client.send_chat_action(from_id, enums.ChatAction.TYPING)
-    free, paid = get_free_quota(from_id), get_paid_quota(from_id)
     client.send_message(
         from_id,
-        BotText.start + f"You have {free} free and {paid} paid quota.",
+        BotText.start,
         disable_web_page_preview=True,
     )
 
 
-@app.on_message(filters.command(["help"]))
 def help_handler(client: Client, message: types.Message):
     chat_id = message.chat.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
     client.send_message(chat_id, BotText.help, disable_web_page_preview=True)
 
 
-@app.on_message(filters.command(["about"]))
 def about_handler(client: Client, message: types.Message):
     chat_id = message.chat.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
     client.send_message(chat_id, BotText.about)
 
 
-@app.on_message(filters.command(["ping"]))
 def ping_handler(client: Client, message: types.Message):
     chat_id = message.chat.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
 
-    def send_message_and_measure_ping():
-        start_time = int(round(time.time() * 1000))
-        reply: types.Message | typing.Any = client.send_message(chat_id, "Starting Ping...")
-
-        end_time = int(round(time.time() * 1000))
-        ping_time = int(round(end_time - start_time))
-        message_sent = True
-        if message_sent:
-            message.reply_text(f"Ping: {ping_time:.2f} ms", quote=True)
-        time.sleep(0.5)
-        client.edit_message_text(chat_id=reply.chat.id, message_id=reply.id, text="Ping Calculation Complete.")
-        time.sleep(1)
-        client.delete_messages(chat_id=reply.chat.id, message_ids=reply.id)
-
-    thread = threading.Thread(target=send_message_and_measure_ping)
-    thread.start()
+    start = time.perf_counter()
+    reply = client.send_message(chat_id, "Starting Ping...")
+    ping_time = (time.perf_counter() - start) * 1000
+    client.edit_message_text(chat_id=reply.chat.id, message_id=reply.id, text=f"Ping: {ping_time:.2f} ms")
 
 
-@app.on_message(filters.command(["buy"]))
-def buy(client: Client, message: types.Message):
-    markup = types.InlineKeyboardMarkup(
-        [
-            [  # First row
-                types.InlineKeyboardButton("10-$1", callback_data="buy-10-1"),
-                types.InlineKeyboardButton("20-$2", callback_data="buy-20-2"),
-                types.InlineKeyboardButton("40-$3.5", callback_data="buy-40-3.5"),
-            ],
-            [  # second row
-                types.InlineKeyboardButton("50-$4", callback_data="buy-50-4"),
-                types.InlineKeyboardButton("75-$6", callback_data="buy-75-6"),
-                types.InlineKeyboardButton("100-$8", callback_data="buy-100-8"),
-            ],
-        ]
-    )
-    message.reply_text("Please choose the amount you want to buy.", reply_markup=markup)
-
-
-@app.on_callback_query(filters.regex(r"buy.*"))
-def send_invoice(client: Client, callback_query: types.CallbackQuery):
-    chat_id = callback_query.message.chat.id
-    data = callback_query.data
-    _, count, price = data.split("-")
-    price = int(float(price) * 100)
-    client.send_invoice(
-        chat_id,
-        f"{count} permanent download quota",
-        "Please make a payment via Stripe",
-        f"{count}",
-        "USD",
-        [types.LabeledPrice(label="VIP", amount=price)],
-        provider_token=os.getenv("PROVIDER_TOKEN"),
-        protect_content=True,
-        start_parameter="no-forward-placeholder",
-    )
-
-
-@app.on_pre_checkout_query()
-def pre_checkout(client: Client, query: types.PreCheckoutQuery):
-    client.answer_pre_checkout_query(query.id, ok=True)
-
-
-@app.on_message(filters.successful_payment)
-def successful_payment(client: Client, message: types.Message):
-    who = message.chat.id
-    amount = message.successful_payment.total_amount  # in cents
-    quota = int(message.successful_payment.invoice_payload)
-    ch = message.successful_payment.provider_payment_charge_id
-    free, paid = credit_account(who, amount, quota, ch)
-    if paid > 0:
-        message.reply_text(f"Payment successful! You now have {free} free and {paid} paid quota.")
-    else:
-        message.reply_text("Something went wrong. Please contact the admin.")
-    message.delete()
-
-
-@app.on_message(filters.command(["stats"]))
 def stats_handler(client: Client, message: types.Message):
     chat_id = message.chat.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
     cpu_usage = psutil.cpu_percent()
     total, used, free, disk = psutil.disk_usage("/")
@@ -249,15 +171,30 @@ def stats_handler(client: Client, message: types.Message):
     )
 
     if message.from_user.id in OWNER:
-        message.reply_text(owner_stats, quote=True)
+        message.reply_text(owner_stats)
     else:
-        message.reply_text(user_stats, quote=True)
+        message.reply_text(user_stats)
 
 
-@app.on_message(filters.command(["settings"]))
+def usage_handler(client: Client, message: types.Message):
+    from usage import render_usage
+
+    if not message.from_user:
+        message.reply_text("Personal usage is unavailable for anonymous senders.")
+        return
+    if AUTHORIZED_USER and message.from_user.id not in [int(i) for i in AUTHORIZED_USER.split(",")]:
+        message.reply_text("You are not authorized to use this bot.")
+        return
+    try:
+        text = render_usage(message.from_user.id)
+    except Exception:
+        logging.exception("Cannot read usage statistics")
+        text = "Usage statistics are temporarily unavailable. Please try again later."
+    message.reply_text(text, parse_mode=enums.ParseMode.DISABLED)
+
+
 def settings_handler(client: Client, message: types.Message):
     chat_id = message.chat.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
     markup = types.InlineKeyboardMarkup(
         [
@@ -279,109 +216,104 @@ def settings_handler(client: Client, message: types.Message):
     client.send_message(chat_id, BotText.settings.format(quality, send_type), reply_markup=markup)
 
 
-@app.on_message(filters.command(["direct"]))
+@private_use
 def direct_download(client: Client, message: types.Message):
     chat_id = message.chat.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
     message_text = message.text
     url, new_name = extract_url_and_name(message_text)
-    logging.info("Direct download using aria2/requests start %s", url)
+
     if url is None or not re.findall(r"^https?://", url.lower()):
-        message.reply_text("Send me a correct LINK.", quote=True)
+        message.reply_text("Send me a correct LINK.")
         return
-    bot_msg = message.reply_text("Direct download request received.", quote=True)
     try:
-        direct_entrance(client, bot_msg, url)
-    except ValueError as e:
-        message.reply_text(e.__str__(), quote=True)
-        bot_msg.delete()
+        check_link(url)
+    except ValueError as exc:
+        message.reply_text(str(exc))
         return
+    bot_msg = message.reply_text("Direct download request received.")
+    bot_msg.request_user_id = message.from_user.id if message.from_user else None
+    direct_entrance(client, bot_msg, url)
 
 
-@app.on_message(filters.command(["spdl"]))
+@private_use
 def spdl_handler(client: Client, message: types.Message):
     chat_id = message.chat.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
     message_text = message.text
     url, new_name = extract_url_and_name(message_text)
-    logging.info("spdl start %s", url)
+
     if url is None or not re.findall(r"^https?://", url.lower()):
-        message.reply_text("Something wrong 🤔.\nCheck your URL and send me again.", quote=True)
+        message.reply_text("Something wrong 🤔.\nCheck your URL and send me again.")
         return
-    bot_msg = message.reply_text("SPDL request received.", quote=True)
     try:
-        special_download_entrance(client, bot_msg, url)
-    except ValueError as e:
-        message.reply_text(e.__str__(), quote=True)
-        bot_msg.delete()
+        check_link(url)
+    except ValueError as exc:
+        message.reply_text(str(exc))
         return
+    bot_msg = message.reply_text("SPDL request received.")
+    bot_msg.request_user_id = message.from_user.id if message.from_user else None
+    special_download_entrance(client, bot_msg, url)
 
 
-@app.on_message(filters.command(["ytdl"]) & filters.group)
+@private_use
 def ytdl_handler(client: Client, message: types.Message):
     # for group only
-    init_user(message.from_user.id)
     client.send_chat_action(message.chat.id, enums.ChatAction.TYPING)
     message_text = message.text
     url, new_name = extract_url_and_name(message_text)
-    logging.info("ytdl start %s", url)
+
     if url is None or not re.findall(r"^https?://", url.lower()):
-        message.reply_text("Check your URL.", quote=True)
+        message.reply_text("Check your URL.")
         return
 
-    bot_msg = message.reply_text("Group download request received.", quote=True)
     try:
-        youtube_entrance(client, bot_msg, url)
-    except ValueError as e:
-        message.reply_text(e.__str__(), quote=True)
-        bot_msg.delete()
+        check_link(url)
+    except ValueError as exc:
+        message.reply_text(str(exc))
         return
+    bot_msg = message.reply_text("Group download request received.")
+
+    bot_msg.request_user_id = message.from_user.id if message.from_user else None
+    youtube_entrance(client, bot_msg, url)
 
 
 def check_link(url: str):
-    ytdl = yt_dlp.YoutubeDL()
+    validate_url(url)
     if re.findall(r"^https://www\.youtube\.com/channel/", url) or "list" in url:
         # TODO maybe using ytdl.extract_info
         raise ValueError("Playlist or channel download are not supported at this moment.")
 
-    if not M3U8_SUPPORT and (re.findall(r"m3u8|\.m3u8|\.m3u$", url.lower())):
-        return "m3u8 links are disabled."
 
-
-@app.on_message(filters.incoming & filters.text)
 @private_use
 def download_handler(client: Client, message: types.Message):
     chat_id = message.from_user.id
-    init_user(chat_id)
     client.send_chat_action(chat_id, enums.ChatAction.TYPING)
     url = message.text
-    logging.info("start %s", url)
 
     try:
         check_link(url)
         # raise pyrogram.errors.exceptions.FloodWait(10)
-        bot_msg: types.Message | Any = message.reply_text("Task received.", quote=True)
+        bot_msg: types.Message | Any = message.reply_text("Task received.")
         client.send_chat_action(chat_id, enums.ChatAction.UPLOAD_VIDEO)
+        bot_msg.request_user_id = message.from_user.id if message.from_user else None
         youtube_entrance(client, bot_msg, url)
     except pyrogram.errors.Flood as e:
         f = BytesIO()
         f.write(str(e).encode())
         f.write(b"Your job will be done soon. Just wait!")
         f.name = "Please wait.txt"
-        message.reply_document(f, caption=f"Flood wait! Please wait {e} seconds...", quote=True)
+        message.reply_document(f, caption=f"Flood wait! Please wait {e} seconds...")
         f.close()
         client.send_message(OWNER, f"Flood wait! 🙁 {e} seconds....")
         time.sleep(e.value)
     except ValueError as e:
-        message.reply_text(e.__str__(), quote=True)
+        message.reply_text(e.__str__())
     except Exception as e:
-        logging.error("Download failed", exc_info=True)
-        message.reply_text(f"❌ Download failed: {e}", quote=True)
+        logging.error("Download failed (%s)", type(e).__name__)
+        message.reply_text("❌ Download failed.")
 
 
-@app.on_callback_query(filters.regex(r"document|video|audio"))
 def format_callback(client: Client, callback_query: types.CallbackQuery):
     chat_id = callback_query.message.chat.id
     data = callback_query.data
@@ -390,7 +322,6 @@ def format_callback(client: Client, callback_query: types.CallbackQuery):
     set_user_settings(chat_id, "format", data)
 
 
-@app.on_callback_query(filters.regex(r"high|medium|low"))
 def quality_callback(client: Client, callback_query: types.CallbackQuery):
     chat_id = callback_query.message.chat.id
     data = callback_query.data
@@ -399,18 +330,127 @@ def quality_callback(client: Client, callback_query: types.CallbackQuery):
     set_user_settings(chat_id, "quality", data)
 
 
-if __name__ == "__main__":
+
+def sync_bot_commands(client: Client):
+    commands = [
+        types.BotCommand("start", "Start the bot"),
+        types.BotCommand("help", "Show help and download instructions"),
+        types.BotCommand("settings", "Choose media format and quality"),
+        types.BotCommand("usage", "View your personal download usage"),
+        types.BotCommand("direct", "Download a direct file URL"),
+        types.BotCommand("spdl", "Download from a supported special website"),
+        types.BotCommand("ytdl", "Download a media URL in a group"),
+        types.BotCommand("stats", "View system statistics"),
+        types.BotCommand("ping", "Check bot response time"),
+        types.BotCommand("about", "About this bot"),
+    ]
+    try:
+        if not client.set_bot_commands(commands, scope=types.BotCommandScopeDefault(), language_code=""):
+            raise RuntimeError("Telegram did not confirm the command update")
+    except Exception as exc:
+        # Command menus are optional. Avoid logging exception text that might contain credentials.
+        logging.warning("Bot command menu update failed (%s); will retry on next startup", type(exc).__name__)
+    else:
+        logging.info("Bot command menu updated")
+
+
+def run_bot():
+    global app, botStartTime
+    app = create_app("bot")
+    app.on_message(filters.command(["start"]))(start_handler)
+    app.on_message(filters.command(["help"]))(help_handler)
+    app.on_message(filters.command(["about"]))(about_handler)
+    app.on_message(filters.command(["ping"]))(ping_handler)
+    app.on_message(filters.command(["stats"]))(stats_handler)
+    app.on_message(filters.command(["usage"]))(usage_handler)
+    app.on_message(filters.command(["settings"]))(settings_handler)
+    app.on_message(filters.command(["direct"]))(direct_download)
+    app.on_message(filters.command(["spdl"]))(spdl_handler)
+    app.on_message(filters.command(["ytdl"]) & filters.group)(ytdl_handler)
+    app.on_message(filters.incoming & filters.text)(download_handler)
+    app.on_callback_query(filters.regex(r"document|video|audio"))(format_callback)
+    app.on_callback_query(filters.regex(r"high|medium|low"))(quality_callback)
+    migrate()
+    from usage import start_collector
+
+    usage_stop, usage_thread = start_collector()
     botStartTime = time.time()
-    scheduler = BackgroundScheduler()
-    scheduler.add_job(reset_free, "cron", hour=0, minute=0)
-    scheduler.start()
-    banner = f"""
+    banner = """
 ▌ ▌         ▀▛▘     ▌       ▛▀▖              ▜            ▌
 ▝▞  ▞▀▖ ▌ ▌  ▌  ▌ ▌ ▛▀▖ ▞▀▖ ▌ ▌ ▞▀▖ ▌  ▌ ▛▀▖ ▐  ▞▀▖ ▝▀▖ ▞▀▌
  ▌  ▌ ▌ ▌ ▌  ▌  ▌ ▌ ▌ ▌ ▛▀  ▌ ▌ ▌ ▌ ▐▐▐  ▌ ▌ ▐  ▌ ▌ ▞▀▌ ▌ ▌
  ▘  ▝▀  ▝▀▘  ▘  ▝▀▘ ▀▀  ▝▀▘ ▀▀  ▝▀   ▘▘  ▘ ▘  ▘ ▝▀  ▝▀▘ ▝▀▘
 
-By @BennyThink, VIP Mode: {ENABLE_VIP} 
+By @BennyThink
     """
     print(banner)
-    app.run()
+    from health import start_monitor
+
+    start_monitor("bot", lambda: app.is_connected)
+    from worker_session import session_file_lock
+
+    try:
+        with session_file_lock(app.workdir / "bot.session.lock"):
+            app.start()
+            try:
+                sync_bot_commands(app)
+                idle()
+            finally:
+                app.stop()
+    finally:
+        usage_stop.set()
+        usage_thread.join(timeout=10)
+
+
+def main(argv=None):
+    args = startup_args if argv is None and startup_args is not None else parse_args(argv)
+    os.environ["MODE"] = args.mode
+    validate_config()
+    if args.mode == "bot":
+        run_bot()
+    else:
+        from queue_tasks import celery_app
+        from worker_runtime import connected, start, stop
+        from routing import Heartbeat, worker_queues
+        from celery.signals import worker_ready, worker_shutdown
+        from health import start_monitor
+
+        try:
+            concurrency = int(os.environ.get("WORKER_CONCURRENCY", "10"))
+            if concurrency < 1:
+                raise ValueError
+        except ValueError:
+            raise SystemExit("WORKER_CONCURRENCY must be a positive integer") from None
+
+        ready = threading.Event()
+        worker_ready.connect(lambda **kwargs: ready.set(), weak=False)
+        worker_shutdown.connect(lambda **kwargs: ready.clear(), weak=False)
+
+        heartbeat = Heartbeat(worker_queues())
+        try:
+            start()
+            heartbeat.start()
+            start_monitor(
+                "worker",
+                lambda: ready.is_set() and heartbeat.thread.is_alive() and connected(),
+                heartbeat,
+            )
+            celery_app.worker_main(
+                [
+                    "worker",
+                    "--pool=threads",
+                    f"--concurrency={concurrency}",
+                    "--loglevel=INFO",
+                    "-Q",
+                    ",".join(heartbeat.queues),
+                ]
+            )
+        finally:
+            try:
+                heartbeat.stop()
+            finally:
+                stop()
+
+
+if __name__ == "__main__":
+    main()

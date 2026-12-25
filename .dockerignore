@@ -3,3 +3,16 @@ venv
 db_data
 .ash_history
 .DS_Store
+
+.env
+.env.*
+!.env.example
+*.session*
+*youtube-cookies*.txt
+.git
+.venv
+data
+*.sqlite
+*.sqlite-*
+.idea
+.ruff_cache

@@ -27,7 +27,6 @@ from tqdm import tqdm
 from config import (
     AUDIO_FORMAT,
     CAPTION_URL_LENGTH_LIMIT,
-    ENABLE_ARIA2,
     TG_NORMAL_MAX_SIZE,
 )
 from utils import shorten_url, sizeof_fmt
@@ -87,9 +86,7 @@ def get_caption(url, video_path):
         logging.warning(f"Error shortening URL: {e}")
         url_for_cap = url
 
-    cap = (
-        f"{file_name}\n\n{url_for_cap}\n\nInfo: {meta['width']}x{meta['height']} {file_size}\t" f"{meta['duration']}s\n"
-    )
+    cap = f"{file_name}\n\n{url_for_cap}\n\nInfo: {meta['width']}x{meta['height']} {file_size}\t{meta['duration']}s\n"
     return cap
 
 

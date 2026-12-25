@@ -8,27 +8,26 @@ import json
 import logging
 import re
 import tempfile
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import final
+from urllib.parse import urlsplit, urlunsplit
 
 import ffmpeg
 import filetype
 from pyrogram import enums, types
+from pyrogram.errors import FileIdInvalid, FileReferenceEmpty, FileReferenceExpired, FileReferenceInvalid
 from tqdm import tqdm
 
-from config import TG_NORMAL_MAX_SIZE, Types
+from config import AUDIO_FORMAT, TG_NORMAL_MAX_SIZE, Types
 from database import Redis
 from database.model import (
-    check_quota,
     get_format_settings,
-    get_free_quota,
-    get_paid_quota,
     get_quality_settings,
-    use_quota,
 )
 from engine.helper import debounce, sizeof_fmt
 
@@ -36,7 +35,7 @@ from engine.helper import debounce, sizeof_fmt
 def generate_input_media(file_paths: list, cap: str) -> list:
     input_media = []
     for path in file_paths:
-        mime = filetype.guess_mime(path)
+        mime = filetype.guess_mime(path) or "application/octet-stream"
         if "video" in mime:
             input_media.append(types.InputMediaVideo(media=path))
         elif "image" in mime:
@@ -59,23 +58,20 @@ class BaseDownloader(ABC):
         if bot_msg.chat.type == enums.ChatType.GROUP or bot_msg.chat.type == enums.ChatType.SUPERGROUP:
             # if in group, we need to find out who send the message
             self._from_user = bot_msg.reply_to_message.from_user.id
+        if task := getattr(bot_msg, "task", None):
+            self._from_user = task.user_id
         self._id = bot_msg.id
         self._tempdir = tempfile.TemporaryDirectory(prefix="ytdl-")
         self._bot_msg: Types.Message = bot_msg
         self._redis = Redis()
-        self._quality = get_quality_settings(self._chat_id)
-        self._format = get_format_settings(self._chat_id)
+        if task := getattr(bot_msg, "task", None):
+            self._quality, self._format = task.quality, task.format
+        else:
+            self._quality = get_quality_settings(self._chat_id)
+            self._format = get_format_settings(self._chat_id)
 
     def __del__(self):
         self._tempdir.cleanup()
-
-    def _record_usage(self):
-        free, paid = get_free_quota(self._from_user), get_paid_quota(self._from_user)
-        logging.info("User %s has %s free and %s paid quota", self._from_user, free, paid)
-        if free + paid < 0:
-            raise Exception("Usage limit exceeded")
-
-        use_quota(self._from_user)
 
     @staticmethod
     def __remove_bash_color(text):
@@ -119,7 +115,7 @@ class BaseDownloader(ABC):
             downloaded = d.get("downloaded_bytes", 0)
             total = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
 
-            if total > TG_NORMAL_MAX_SIZE:
+            if max(total, downloaded) > TG_NORMAL_MAX_SIZE:
                 msg = f"Your download file size {sizeof_fmt(total)} is too large for Telegram."
                 raise Exception(msg)
 
@@ -157,39 +153,36 @@ class BaseDownloader(ABC):
         }
 
     def send_something(self, *, chat_id, files, _type, caption=None, thumb=None, **kwargs):
+        if getattr(self, "_cache_lock_lost", None) and self._cache_lock_lost.is_set():
+            raise RuntimeError("Cache lock lost")
         self._client.send_chat_action(chat_id, enums.ChatAction.UPLOAD_DOCUMENT)
         is_cache = kwargs.pop("cache", False)
-        if len(files) > 1 and is_cache == False:
-            inputs = generate_input_media(files, caption)
-            return self._client.send_media_group(chat_id, inputs)[0]
-        else:
-            file_arg_name = None
-            if _type == "photo":
-                file_arg_name = "photo"
-            elif _type == "video":
-                file_arg_name = "video"
-            elif _type == "animation":
-                file_arg_name = "animation"
-            elif _type == "document":
-                file_arg_name = "document"
-            elif _type == "audio":
-                file_arg_name = "audio"
+        if getattr(self._bot_msg, "task", None):
+            self._client.usage_cached = is_cache
+        media_types = kwargs.pop("media_types", [])
+        if len(files) > 1:
+            if is_cache:
+                constructors = {
+                    "document": types.InputMediaDocument,
+                    "video": types.InputMediaVideo,
+                    "audio": types.InputMediaAudio,
+                    "photo": types.InputMediaPhoto,
+                }
+                inputs = [constructors[kind](media=file_id) for kind, file_id in zip(media_types, files, strict=True)]
+                inputs[0].caption = caption
             else:
-                logging.error("Unknown _type encountered: %s", _type)
-                return None
-
-            send_args = {
-                "chat_id": chat_id,
-                file_arg_name: files[0],
-                "caption": caption,
-                "progress": self.upload_hook,
+                inputs = generate_input_media(files, caption)
+            return self._client.send_media_group(chat_id, inputs)
+        else:
+            return self._methods[_type](
+                chat_id,
+                files[0],
+                caption=caption,
+                thumb=thumb,
+                progress=self.upload_hook,
+                # progress_args=(self._bot_msg,),
                 **kwargs,
-            }
-
-            if _type in ["video", "animation", "document", "audio"] and thumb is not None:
-                send_args["thumb"] = thumb
-
-            return self._methods[_type](**send_args)
+            )
 
     def get_metadata(self):
         video_path = list(Path(self._tempdir.name).glob("*"))[0]
@@ -225,87 +218,64 @@ class BaseDownloader(ABC):
 
         success = SimpleNamespace(document=None, video=None, audio=None, animation=None, photo=None)
         if self._format == "document":
-            logging.info("Sending as document for %s", self._url)
+            logging.info("Sending as document")
             success = self.send_something(
                 chat_id=self._chat_id,
                 files=files,
                 _type="document",
                 thumb=meta.get("thumb"),
                 force_document=True,
-                caption=meta.get("caption"),
-            )
-        elif self._format == "photo":
-            logging.info("Sending as photo for %s", self._url)
-            success = self.send_something(
-                chat_id=self._chat_id,
-                files=files,
-                _type="photo",
-                caption=meta.get("caption"),
+                caption=meta["caption"],
+                cache=meta.get("cache", False),
+                media_types=meta.get("media_types", []),
             )
         elif self._format == "audio":
-            logging.info("Sending as audio for %s", self._url)
+            logging.info("Sending as audio")
             success = self.send_something(
                 chat_id=self._chat_id,
                 files=files,
                 _type="audio",
-                caption=meta.get("caption"),
+                caption=meta["caption"],
+                cache=meta.get("cache", False),
+                media_types=meta.get("media_types", []),
             )
         elif self._format == "video":
-            logging.info("Sending as video for %s", self._url)
-            attempt_methods = ["video", "animation", "audio", "photo"]
-            video_meta = meta.copy()
-
-            upload_successful = False  # Flag to track if any method succeeded
-            for method in attempt_methods:
-                current_meta = video_meta.copy()
-
-                if method == "photo":
-                    current_meta.pop("thumb", None)
-                    current_meta.pop("duration", None)
-                    current_meta.pop("height", None)
-                    current_meta.pop("width", None)
-                elif method == "audio":
-                    current_meta.pop("height", None)
-                    current_meta.pop("width", None)
-
-                try:
-                    success_obj = self.send_something(
-                        chat_id=self._chat_id,
-                        files=files,
-                        _type=method,
-                        **current_meta
-                    )
-
-                    if method == "video":
-                        success = success_obj
-                    elif method == "animation":
-                        success = success_obj
-                    elif method == "photo":
-                        success = success_obj
-                    elif method == "audio":
-                        success = success_obj
-
-                    upload_successful = True # Set flag to True on success
-                    break
-                except Exception as e:
-                    logging.error("Retry to send as %s, error: %s", method, e)
-
-            # Check the flag after the loop
-            if not upload_successful:
-                raise ValueError("ERROR: For direct links, try again with `/direct`.")
-
+            logging.info("Sending as video")
+            success = self.send_something(chat_id=self._chat_id, files=files, _type="video", **meta)
         else:
-            logging.error("Unknown upload format settings for %s", self._format)
+            logging.error("Unknown upload format settings")
             return
 
         video_key = self._calc_video_key()
-        obj = success.document or success.video or success.audio or success.animation or success.photo
+        messages = success if isinstance(success, list) else [success]
+        media = [
+            next(
+                (
+                    (name, getattr(msg, name))
+                    for name in ("document", "video", "audio", "animation", "photo")
+                    if getattr(msg, name, None)
+                ),
+                None,
+            )
+            for msg in messages
+        ]
+        ids = [item[1].file_id for item in media if item is not None]
+        if len(ids) != len(messages):
+            raise ValueError("Upload returned no media identifier")
         mapping = {
-            "file_id": json.dumps([getattr(obj, "file_id", None)]),
-            "meta": json.dumps({k: v for k, v in meta.items() if k != "thumb"}, ensure_ascii=False),
+            "file_id": json.dumps(ids),
+            "meta": json.dumps(
+                {
+                    **{k: v for k, v in meta.items() if k not in {"thumb", "caption", "cache", "media_types"}},
+                    "caption": "Cached media",
+                    "media_types": [item[0] for item in media],
+                },
+                ensure_ascii=False,
+            ),
         }
 
-        self._redis.add_cache(video_key, mapping)
+        if len(ids) == 1 or all(item[0] != "animation" for item in media):
+            self._redis.add_cache(video_key, mapping)
         # change progress bar to done
         self._bot_msg.edit_text("✅ Success")
         return success
@@ -314,22 +284,63 @@ class BaseDownloader(ABC):
         return self._redis.get_cache(self._calc_video_key())
 
     def _calc_video_key(self):
-        h = hashlib.md5()
-        h.update((self._url + self._quality + self._format).encode())
-        key = h.hexdigest()
-        return key
+        parsed = urlsplit(self._url)
+        normalized = urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query, ""))
+        values = [normalized, self._quality, self._format, str(AUDIO_FORMAT)]
+        version = "v4-shared"
+        return (
+            "ytdl:cache:" + version + ":" + hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+        )
 
     @final
     def start(self):
-        check_quota(self._from_user)
-        if cache := self._get_video_cache():
-            logging.info("Cache hit for %s", self._url)
-            meta, file_id = json.loads(cache["meta"]), json.loads(cache["file_id"])
-            meta["cache"] = True
-            self._upload(file_id, meta)
-        else:
-            self._start()
-        self._record_usage()
+        lock = self._redis.r.lock(
+            self._calc_video_key() + ":lock", timeout=120, blocking_timeout=120, thread_local=False
+        )
+        acquired = False
+        stop = threading.Event()
+        self._cache_lock_lost = threading.Event()
+        thread = None
+
+        def renew():
+            while not stop.wait(30):
+                try:
+                    if not lock.extend(120, replace_ttl=True):
+                        self._cache_lock_lost.set()
+                        return
+                except Exception:
+                    self._cache_lock_lost.set()
+                    return
+
+        try:
+            acquired = lock.acquire()
+            if not acquired:
+                raise RuntimeError("A matching download is already in progress")
+            thread = threading.Thread(target=renew, daemon=True)
+            thread.start()
+            if cache := self._get_video_cache():
+                meta, file_id = json.loads(cache["meta"]), json.loads(cache["file_id"])
+                if file_id and all(file_id) and len(meta.get("media_types", [])) == len(file_id):
+                    meta["cache"] = True
+                    try:
+                        self._upload(file_id, meta)
+                    except (FileIdInvalid, FileReferenceEmpty, FileReferenceExpired, FileReferenceInvalid):
+                        self._redis.r.delete(self._calc_video_key())
+                        self._start()
+                else:
+                    self._start()
+            else:
+                self._start()
+        finally:
+            stop.set()
+            if thread:
+                thread.join()
+            if acquired:
+                try:
+                    lock.release()
+                except Exception:
+                    logging.warning("Cache lock was lost before release")
+            self._tempdir.cleanup()
 
     @abstractmethod
     def _start(self):

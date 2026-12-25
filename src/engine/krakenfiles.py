@@ -6,8 +6,10 @@
 __author__ = "SanujaNS <sanujas@sanuja.biz>"
 
 import requests
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from engine.direct import DirectDownload
+from engine.security import validate_url
 
 
 def krakenfiles_download(client, bot_message, url: str):
@@ -15,20 +17,16 @@ def krakenfiles_download(client, bot_message, url: str):
 
     def _extract_form_data(url: str) -> list[tuple[str, str]]:
         try:
-            resp = session.get(url)
+            validate_url(url)
+            resp = session.get(url, timeout=(10, 30), allow_redirects=False)
             resp.raise_for_status()
             soup = BeautifulSoup(resp.content, "html.parser")
 
-            if post_url := soup.xpath('//form[@id="dl-form"]/@action'):
-                post_url = f"https://krakenfiles.com{post_url[0]}"
-            else:
-                raise ValueError("ERROR: Unable to find post link.")
-            if token := soup.xpath('//input[@id="dl-token"]/@value'):
-                data = {"token": token[0]}
-            else:
-                raise ValueError("ERROR: Unable to find token for post.")
-
-            return list(zip(post_url, data))
+            form = soup.select_one("form#dl-form")
+            token = soup.select_one("input#dl-token")
+            if not form or not form.get("action") or not token or not token.get("value"):
+                raise ValueError("Unable to find download form or token")
+            return [(urljoin(url, form["action"]), {"token": token["value"]})]
 
         except requests.RequestException as e:
             raise ValueError(f"Failed to fetch page: {str(e)}")
@@ -38,7 +36,8 @@ def krakenfiles_download(client, bot_message, url: str):
     def _get_download_url(form_data: list[tuple[str, str]]) -> str:
         for post_url, data in form_data:
             try:
-                response = session.post(post_url, data=data)
+                validate_url(post_url)
+                response = session.post(post_url, data=data, timeout=(10, 30), allow_redirects=False)
                 response.raise_for_status()
 
                 json_data = response.json()
@@ -64,10 +63,11 @@ def krakenfiles_download(client, bot_message, url: str):
 
         except ValueError as e:
             bot_message.edit_text(f"Download failed!❌\n{str(e)}")
+            raise
         except Exception as e:
             bot_message.edit_text(
-                f"Download failed!❌\nAn error occurred: {str(e)}\n"
-                "Please check your URL and try again."
+                f"Download failed!❌\nAn error occurred: {str(e)}\nPlease check your URL and try again."
             )
+            raise
 
     _download(url)

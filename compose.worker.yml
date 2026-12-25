@@ -1,0 +1,21 @@
+# Run on a remote host with a dedicated .env using authenticated private/TLS endpoints.
+services:
+  worker:
+    image: bennythink/ytdlbot
+    env_file: [.env]
+    environment:
+      MODE: worker
+      WORKER_SESSION_DIR: /sessions
+    volumes:
+      - worker-sessions:/sessions
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -m, health]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 90s
+    stop_grace_period: 5m
+
+volumes:
+  worker-sessions:
