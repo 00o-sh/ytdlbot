@@ -13,12 +13,8 @@ from pyrogram import Client, types
 
 
 class BotText:
-
     start = """
     Welcome to YouTube Download bot. Type /help for more information.
-    EU🇪🇺: @benny_2ytdlbot
-    SG🇸🇬：@benny_ytdlbot
-
     Join https://t.me/ytdlbot0 for updates.\n\n"""
 
     help = """
@@ -28,13 +24,16 @@ class BotText:
 
 3. If the bot doesn't work, try again or join https://t.me/ytdlbot0 for updates.
 
+Use /usage to see your personal download counts, files, total size, and cache hits.
+
 4. Want to deploy it yourself?\nHere's the source code: https://github.com/tgbot-collection/ytdlbot
     """
 
     about = "YouTube Downloader by @BennyThink.\n\nOpen source on GitHub: https://github.com/tgbot-collection/ytdlbot"
 
     settings = """
-Please choose the preferred format and video quality for your video. These settings only **apply to YouTube videos**.
+Please choose the preferred format and video quality for your video. Video quality selection applies to YouTube. Sending type applies to downloaded media.
+Audio mode extracts the audio track; the source must contain audio.
 High: 1080P
 Medium: 720P
 Low: 480P

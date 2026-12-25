@@ -1,236 +1,76 @@
-#!/usr/bin/env python3
-# coding: utf-8
-import logging
-import math
-import os
+"""Per-chat settings stored in SQLite."""
+
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import (
-    BigInteger,
-    Column,
-    Enum,
-    Float,
-    ForeignKey,
-    Integer,
-    String,
-    create_engine,
-)
-from sqlalchemy.dialects.mysql import JSON
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship, sessionmaker
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import BigInteger, CheckConstraint, Column, String, create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
 
-from config import ENABLE_VIP, FREE_DOWNLOAD
-
-
-class PaymentStatus:
-    PENDING = "pending"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    REFUNDED = "refunded"
-
+from config import DB_DSN
 
 Base = declarative_base()
 
 
-class User(Base):
-    __tablename__ = "users"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(BigInteger, unique=True, nullable=False)  # telegram user id
-    free = Column(Integer, default=FREE_DOWNLOAD)
-    paid = Column(Integer, default=0)
-    config = Column(JSON)
-
-    settings = relationship("Setting", back_populates="user", cascade="all, delete-orphan", uselist=False)
-    payments = relationship("Payment", back_populates="user", cascade="all, delete-orphan")
-
-
 class Setting(Base):
-    __tablename__ = "settings"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    quality = Column(Enum("high", "medium", "low", "audio", "custom"), nullable=False, default="high")
-    format = Column(Enum("video", "audio", "document"), nullable=False, default="video")
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-
-    user = relationship("User", back_populates="settings")
-
-
-class Payment(Base):
-    __tablename__ = "payments"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    method = Column(String(50), nullable=False)
-    amount = Column(Float, nullable=False)
-    status = Column(
-        Enum(
-            PaymentStatus.PENDING,
-            PaymentStatus.COMPLETED,
-            PaymentStatus.FAILED,
-            PaymentStatus.REFUNDED,
-        ),
-        nullable=False,
+    __tablename__ = "chat_settings"
+    chat_id = Column(BigInteger, primary_key=True)
+    quality = Column(String(6), nullable=False, default="high", server_default="high")
+    format = Column(String(8), nullable=False, default="video", server_default="video")
+    __table_args__ = (
+        CheckConstraint("quality IN ('high', 'medium', 'low')", name="ck_chat_settings_quality"),
+        CheckConstraint("format IN ('video', 'audio', 'document')", name="ck_chat_settings_format"),
     )
-    transaction_id = Column(String(100))
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-
-    user = relationship("User", back_populates="payments")
 
 
-def create_session():
-    engine = create_engine(
-        os.getenv("DB_DSN"),
-        pool_size=50,
-        max_overflow=100,
-        pool_timeout=30,
-        pool_recycle=1800,
-    )
-    Base.metadata.create_all(engine)
-    return sessionmaker(bind=engine)
+engine = create_engine(DB_DSN, **({"connect_args": {"timeout": 30}} if DB_DSN.startswith("sqlite:") else {}))
+SessionFactory = sessionmaker(bind=engine)
 
 
-SessionFactory = create_session()
+def migrate():
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).parent / "migrations"))
+    config.attributes["connection"] = engine.connect()
+    try:
+        command.upgrade(config, "head")
+    finally:
+        config.attributes["connection"].close()
 
 
 @contextmanager
-def session_manager():
-    s = SessionFactory()
-    try:
-        yield s
-        s.commit()
-    except Exception as e:
-        s.rollback()
-        raise
-    finally:
-        s.close()
-
-
-def get_quality_settings(tgid) -> Literal["high", "medium", "low", "audio", "custom"]:
-    with session_manager() as session:
-        user = session.query(User).filter(User.user_id == tgid).first()
-        if user and user.settings:
-            return user.settings.quality
-
-        return "high"
-
-
-def get_format_settings(tgid) -> Literal["video", "audio", "document"]:
-    with session_manager() as session:
-        user = session.query(User).filter(User.user_id == tgid).first()
-        if user and user.settings:
-            return user.settings.format
-        return "video"
-
-
-def set_user_settings(tgid: int, key: str, value: str):
-    # set quality or format settings
-    with session_manager() as session:
-        # find user first
-        user = session.query(User).filter(User.user_id == tgid).first()
-        # upsert
-        setting = session.query(Setting).filter(Setting.user_id == user.id).first()
-        if setting:
-            setattr(setting, key, value)
-        else:
-            session.add(Setting(user_id=user.id, **{key: value}))
-
-
-def get_free_quota(uid: int):
-    if not ENABLE_VIP:
-        return math.inf
-
-    with session_manager() as session:
-        data = session.query(User).filter(User.user_id == uid).first()
-        if data:
-            return data.free
-        return FREE_DOWNLOAD
-
-
-def get_paid_quota(uid: int):
-    if ENABLE_VIP:
-        with session_manager() as session:
-            data = session.query(User).filter(User.user_id == uid).first()
-            if data:
-                return data.paid
-
-            return 0
-
-    return math.inf
-
-
-def reset_free_quota(uid: int):
-    with session_manager() as session:
-        data = session.query(User).filter(User.user_id == uid).first()
-        if data:
-            data.free = 5
-
-
-def add_paid_quota(uid: int, amount: int):
-    with session_manager() as session:
-        data = session.query(User).filter(User.user_id == uid).first()
-        if data:
-            data.paid += amount
-
-
-def check_quota(uid: int):
-    if not ENABLE_VIP:
-        return
-
-    with session_manager() as session:
-        data = session.query(User).filter(User.user_id == uid).first()
-        if data and (data.free + data.paid) <= 0:
-            raise Exception("Quota exhausted. Please /buy or wait until free quota is reset")
-
-
-def use_quota(uid: int):
-    # use free first, then paid
-    if not ENABLE_VIP:
-        return
-
-    with session_manager() as session:
-        user = session.query(User).filter(User.user_id == uid).first()
-        if user:
-            if user.free > 0:
-                user.free -= 1
-            elif user.paid > 0:
-                user.paid -= 1
-            else:
-                raise Exception("Quota exhausted. Please /buy or wait until free quota is reset")
-
-
-def init_user(uid: int):
-    with session_manager() as session:
-        user = session.query(User).filter(User.user_id == uid).first()
-        if not user:
-            session.add(User(user_id=uid))
-
-
-def reset_free():
-    with session_manager() as session:
-        users = session.query(User).all()
-        for user in users:
-            user.free = FREE_DOWNLOAD
-        session.commit()
-
-
-def credit_account(who, total_amount: int, quota: int, transaction, method="stripe"):
-    with session_manager() as session:
-        user = session.query(User).filter(User.user_id == who).first()
-        if user:
-            dollar = total_amount / 100
-            user.paid += quota
-            logging.info("user %d credited with %d tokens, payment:$%.2f", who, user.paid, dollar)
-            session.add(
-                Payment(
-                    method=method,
-                    amount=total_amount,
-                    status=PaymentStatus.COMPLETED,
-                    transaction_id=transaction,
-                    user_id=user.id,
-                )
-            )
+def session_manager(*, write=False):
+    with SessionFactory() as session:
+        try:
+            if write and session.bind.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            yield session
             session.commit()
-            return user.free, user.paid
+        except Exception:
+            session.rollback()
+            raise
 
-        return None, None
+
+def get_quality_settings(chat_id: int) -> Literal["high", "medium", "low"]:
+    with session_manager() as session:
+        setting = session.get(Setting, chat_id)
+        return setting.quality if setting else "high"
+
+
+def get_format_settings(chat_id: int) -> Literal["video", "audio", "document"]:
+    with session_manager() as session:
+        setting = session.get(Setting, chat_id)
+        return setting.format if setting else "video"
+
+
+def set_user_settings(chat_id: int, key: str, value: str):
+    allowed = {"quality": {"high", "medium", "low"}, "format": {"video", "audio", "document"}}
+    if key not in allowed or value not in allowed[key]:
+        raise ValueError("Invalid setting")
+    with session_manager(write=True) as session:
+        setting = session.get(Setting, chat_id)
+        if setting is None:
+            setting = Setting(chat_id=chat_id)
+            session.add(setting)
+        setattr(setting, key, value)

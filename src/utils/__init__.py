@@ -41,7 +41,7 @@ def is_youtube(url: str) -> bool:
             return False
 
         parsed = urlparse(url)
-        return parsed.netloc.lower() in {'youtube.com', 'www.youtube.com', 'youtu.be'}
+        return parsed.netloc.lower() in {"youtube.com", "www.youtube.com", "youtu.be"}
 
     except Exception:
         return False
@@ -69,7 +69,7 @@ def current_time(ts=None):
 
 def clean_tempfile():
     patterns = ["ytdl*", "spdl*", "leech*", "direct*"]
-    temp_path = pathlib.Path(TMPFILE_PATH or tempfile.gettempdir())
+    temp_path = pathlib.Path(tempfile.gettempdir())
 
     for pattern in patterns:
         for item in temp_path.glob(pattern):
