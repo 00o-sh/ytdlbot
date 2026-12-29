@@ -3,7 +3,6 @@
 import os
 import tempfile
 
-import ffmpeg
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -11,7 +10,7 @@ import filetype
 import yt_dlp
 from config import AUDIO_FORMAT, TG_NORMAL_MAX_SIZE
 from engine.security import public_get
-from utils import is_youtube
+from utils import is_youtube, media
 
 
 @dataclass(frozen=True)
@@ -189,8 +188,8 @@ class DownloadEngine:
             source = Path(file)
             target = source.with_name(source.stem + ".audio." + extension)
             try:
-                ffmpeg.input(str(source)).output(str(target), vn=None).run(capture_stdout=True, capture_stderr=True)
-            except ffmpeg.Error:
+                media.extract_audio(source, target)
+            except media.MediaError:
                 target.unlink(missing_ok=True)
                 raise ValueError("Audio extraction failed; verify that the media contains audio") from None
             source.unlink()

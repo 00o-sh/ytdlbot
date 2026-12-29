@@ -14,8 +14,6 @@ import uuid
 from http.cookiejar import MozillaCookieJar
 from urllib.parse import quote_plus, urlparse
 
-import ffmpeg
-
 
 def sizeof_fmt(num: int, suffix="B"):
     for unit in ["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi"]:
