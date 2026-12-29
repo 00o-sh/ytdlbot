@@ -204,7 +204,7 @@ The remote file has no `build` section, so build or transfer the exact matching 
 
 ## Run locally without Docker
 
-Install Python 3.12, uv, FFmpeg (including ffprobe), and Redis. Run from the repository root so `.env` and relative paths are consistent. Start a local Redis server with authentication, AOF persistence and no eviction. The supplied Compose Redis is not reachable from the host at `127.0.0.1:6379` because it has no published port.
+Install Python 3.14, uv, FFmpeg (including ffprobe), and Redis. Run from the repository root so `.env` and relative paths are consistent. Start a local Redis server with authentication, AOF persistence and no eviction. The supplied Compose Redis is not reachable from the host at `127.0.0.1:6379` because it has no published port.
 
 Copy `.env.example` to `.env`, fill the Telegram credentials and configure URLs for your actual local Redis:
 

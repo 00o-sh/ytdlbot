@@ -17,7 +17,6 @@ from types import SimpleNamespace
 from typing import final
 from urllib.parse import urlsplit, urlunsplit
 
-import ffmpeg
 import filetype
 from pyrogram import enums, types
 from pyrogram.errors import FileIdInvalid, FileReferenceEmpty, FileReferenceExpired, FileReferenceInvalid
@@ -30,6 +29,7 @@ from database.model import (
     get_quality_settings,
 )
 from engine.helper import debounce, sizeof_fmt
+from utils import media
 
 
 def generate_input_media(file_paths: list, cap: str) -> list:
@@ -189,7 +189,7 @@ class BaseDownloader(ABC):
         filename = Path(video_path).name
         width = height = duration = 0
         try:
-            video_streams = ffmpeg.probe(video_path, select_streams="v")
+            video_streams = media.probe(video_path, select_streams="v")
             for item in video_streams.get("streams", []):
                 height = item["height"]
                 width = item["width"]
@@ -199,12 +199,8 @@ class BaseDownloader(ABC):
         try:
             thumb = Path(video_path).parent.joinpath(f"{uuid.uuid4().hex}-thunmnail.png").as_posix()
             # A thumbnail's width and height should not exceed 320 pixels.
-            ffmpeg.input(video_path, ss=duration / 2).filter(
-                "scale",
-                "if(gt(iw,ih),300,-1)",  # If width > height, scale width to 320 and height auto
-                "if(gt(iw,ih),-1,300)",
-            ).output(thumb, vframes=1).run()
-        except ffmpeg._run.Error:
+            media.save_thumbnail(video_path, thumb, duration / 2)
+        except media.MediaError:
             thumb = None
 
         caption = f"{self._url}\n{filename}\n\nResolution: {width}x{height}\nDuration: {duration} seconds"

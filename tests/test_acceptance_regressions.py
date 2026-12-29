@@ -67,9 +67,9 @@ class AcceptanceRegressions(unittest.TestCase):
             )
             with patch("download.AUDIO_FORMAT", "m4a"):
                 files = engine._extract_audio([source])
-            import ffmpeg
+            from utils import media
 
-            streams = ffmpeg.probe(files[0])["streams"]
+            streams = media.probe(files[0])["streams"]
             self.assertEqual({stream["codec_type"] for stream in streams}, {"audio"})
             self.assertFalse(source.exists())
             self.assertTrue(Path(files[0]).stat().st_size > 0)

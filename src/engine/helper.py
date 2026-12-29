@@ -14,8 +14,6 @@ import time
 from http import HTTPStatus
 from io import StringIO
 
-import ffmpeg
-import ffpb
 import filetype
 import pyrogram
 import requests
@@ -29,7 +27,7 @@ from config import (
     CAPTION_URL_LENGTH_LIMIT,
     TG_NORMAL_MAX_SIZE,
 )
-from utils import shorten_url, sizeof_fmt
+from utils import media, shorten_url, sizeof_fmt
 
 
 def debounce(wait_seconds):
@@ -96,7 +94,7 @@ def convert_audio_format(video_paths: list, bm):
     # 3. non default format
 
     for path in video_paths:
-        streams = ffmpeg.probe(path)["streams"]
+        streams = media.probe(path)["streams"]
         if AUDIO_FORMAT is None and len(streams) == 1 and streams[0]["codec_type"] == "audio":
             logging.info("%s is audio, default format, no need to convert", path)
         elif AUDIO_FORMAT is None and len(streams) >= 2:

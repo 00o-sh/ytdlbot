@@ -87,6 +87,6 @@ class ModeCLI(unittest.TestCase):
             start.assert_called_once()
             args = worker.call_args.args[0]
             self.assertIn("--pool=threads", args)
-            self.assertIn("--concurrency=2", args)
+            self.assertIn("--concurrency=10", args)
             stop.assert_called_once()
             heartbeat.return_value.stop.assert_called_once()
